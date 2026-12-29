@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>org.rigkontrol2.audio-hal</string>
+<key>CFBundleName</key><string>Rig Kontrol 2</string>
+<key>CFBundleExecutable</key><string>RKHALDriver</string>
+<key>CFBundlePackageType</key><string>BNDL</string>
+<key>CFBundleVersion</key><string>20</string>
+<key>CFBundleShortVersionString</key><string>0.6.1</string>
+<key>CFPlugInFactories</key>
+<dict><key>7949DCA6-5A96-48B2-AE75-4C2E8D2A9B41</key><string>RKHALFactory</string></dict>
+<key>CFPlugInTypes</key>
+<dict><key>443ABAB8-E7B3-491A-B985-BEB9187030DB</key><array><string>7949DCA6-5A96-48B2-AE75-4C2E8D2A9B41</string></array></dict>
+<key>CFPlugInDynamicRegistration</key><false/>
+<key>AudioServerPlugIn_MachServices</key><array><string>org.rigkontrol2.audio-broker</string></array>
+</dict></plist>

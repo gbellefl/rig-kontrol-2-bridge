@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+/bin/launchctl bootstrap system /Library/LaunchDaemons/org.rigkontrol2.audio-broker.plist
+# Core Audio scans the HAL plug-in directory at service startup.
+/usr/bin/killall coreaudiod >/dev/null 2>&1 || true
+exit 0

@@ -1,0 +1,6 @@
+#!/bin/sh
+# If this specific service already exists, stop it before replacing its files.
+if /bin/launchctl print system/org.rigkontrol2.audio-broker >/dev/null 2>&1; then
+    /bin/launchctl bootout system/org.rigkontrol2.audio-broker || exit 1
+fi
+exit 0

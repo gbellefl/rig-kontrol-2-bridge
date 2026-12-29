@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>org.rigkontrol2.audio-broker</string>
+<key>ProgramArguments</key><array><string>/Library/Application Support/Rig Kontrol 2 Bridge/RKAudioBroker</string></array>
+<key>UserName</key><string>_coreaudiod</string>
+<key>MachServices</key><dict><key>org.rigkontrol2.audio-broker</key><true/></dict>
+<key>RunAtLoad</key><true/>
+</dict></plist>

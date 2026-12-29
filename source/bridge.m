@@ -2,10 +2,14 @@
 #import <CoreMIDI/CoreMIDI.h>
 #import <IOKit/IOKitLib.h>
 #import <IOUSBHost/IOUSBHost.h>
+#import "RKAudioSession.h"
+#import "RKAudioCodec.h"
 #include <stdatomic.h>
 #include <unistd.h>
 
 enum { FootswitchCount = 6, ExpressionCC = 27, MinimumPedalSpan = 32 };
+static NSString *const AlwaysOnSwitchesKey = @"AlwaysOnSwitches";
+static NSString *const LegacyPresetModeKey = @"PresetModeForSwitches4And5";
 static NSString *const PedalCalibrationKey = @"ExpressionPedalCalibration";
 
 static int pedalMIDIValue(int raw, int heel, int toe)
@@ -137,14 +141,50 @@ static BOOL writeFootswitchLEDs(IOUSBHostPipe *reader, IOUSBHostPipe *writer, un
     return exchangeCommand(reader, writer, report, sizeof(report), 0.15, nil) != nil;
 }
 
-static NSString *runControlInput(atomic_bool *stop, const atomic_uchar *footswitchLEDs,
-                                 void (^ready)(void), void (^ledStatus)(BOOL),
-                                 void (^press)(unsigned switchIndex), void (^pedal)(int raw))
+static io_service_t findRigKontrol(void)
 {
     CFMutableDictionaryRef matching = [IOUSBHostDevice createMatchingDictionaryWithVendorID:@0x17cc
         productID:@0x1969 bcdDevice:nil deviceClass:nil deviceSubclass:nil deviceProtocol:nil speed:nil
         productIDArray:nil];
-    io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, matching);
+    return IOServiceGetMatchingService(kIOMainPortDefault, matching);
+}
+
+static BOOL resetRigKontrol(atomic_bool *stop, NSError **error)
+{
+    io_service_t service = findRigKontrol();
+    if (!service) return NO;
+    uint64_t previousID = 0;
+    IORegistryEntryGetRegistryEntryID(service, &previousID);
+    IOUSBHostDevice *device = [[IOUSBHostDevice alloc] initWithIOService:service
+        options:IOUSBHostObjectInitOptionsNone queue:nil error:error interestHandler:nil];
+    IOObjectRelease(service);
+    if (!device) return NO;
+    const BOOL reset = [device resetWithError:error];
+    [device destroy];
+    if (!reset) return NO;
+
+    for (unsigned attempt = 0; attempt < 30 && !atomic_load(stop); ++attempt) {
+        io_service_t replacement = findRigKontrol();
+        if (replacement) {
+            uint64_t currentID = 0;
+            IORegistryEntryGetRegistryEntryID(replacement, &currentID);
+            IOObjectRelease(replacement);
+            if (currentID != 0 && currentID != previousID) {
+                usleep(500000);
+                return !atomic_load(stop);
+            }
+        }
+        usleep(100000);
+    }
+    return NO;
+}
+
+static NSString *runControlInputAttempt(atomic_bool *stop, const atomic_uchar *footswitchLEDs,
+                                 void (^ready)(void), void (^ledStatus)(BOOL),
+                                 void (^press)(unsigned switchIndex), void (^pedal)(int raw),
+                                 RKAudioSession *audio, void (^audioStatus)(NSString *), BOOL mayReset, BOOL *retryAudio)
+{
+    io_service_t service = findRigKontrol();
     if (!service)
         return @"Rig Kontrol 2 is missing from USB.";
 
@@ -179,7 +219,7 @@ static NSString *runControlInput(atomic_bool *stop, const atomic_uchar *footswit
         return @"USB configuration did not expose the control interface.";
 
     IOUSBHostInterface *interface = [[IOUSBHostInterface alloc] initWithIOService:control
-        options:IOUSBHostObjectInitOptionsNone queue:nil error:&error interestHandler:nil];
+        options:IOUSBHostObjectInitOptionsNone queue:audio.usbQueue error:&error interestHandler:nil];
     IOObjectRelease(control);
     if (!interface)
         return failure(@"Unable to open the control interface", error);
@@ -191,11 +231,55 @@ static NSString *runControlInput(atomic_bool *stop, const atomic_uchar *footswit
     IOUSBHostPipe *reader = [interface copyPipeWithAddress:0x81 error:&error];
     IOUSBHostPipe *writer = reader ? [interface copyPipeWithAddress:0x01 error:&error] : nil;
     NSString *result = nil;
+    NSData *deviceInfo = nil;
+    BOOL audioStarted = NO;
+    BOOL controlTimedOut = NO;
+    unsigned alignment = 0;
+    unsigned audioRestarts = 0;
+    uint64_t audioStartedAt = 0;
     if (writer == nil)
         result = failure(@"Open the USB command pipes", error);
-    else if (!request(reader, writer, 0x01, 0.45, &error))
+    else if (!(deviceInfo = request(reader, writer, 0x01, 0.45, &error))) {
         result = failure(@"Read the device information", error);
-    else {
+        controlTimedOut = error == nil || (IOReturn)error.code == kIOReturnTimeout;
+    } else {
+        if (audio) {
+            if (!RKAudioDeviceInfo(deviceInfo.bytes, deviceInfo.length, &alignment)) {
+                audioStatus(@"Unsupported or incomplete USB audio device specification.");
+            } else {
+                const unsigned rate = [audio prepareRate];
+                if (rate != RKAudioRate && rate != RKAudioRate48) {
+                    *retryAudio = YES;
+                    [interface destroy];
+                    return @"Native audio service unavailable or unsupported rate.";
+                }
+                const size_t bytesPerMicroframe = RKAudioPacketRequest(alignment, rate);
+                const uint8_t setup[] = {0x09, rate == RKAudioRate48 ? 1 : 0, 2, (uint8_t)bytesPerMicroframe,
+                                         (uint8_t)(bytesPerMicroframe >> 8), 1};
+                NSData *answer = exchangeCommand(reader, writer, setup, sizeof(setup), 0.45, &error);
+                const uint8_t *reply = answer.bytes;
+                if (answer.length < 2 || reply[1] != 1) {
+                    audioStatus([NSString stringWithFormat:@"Device rejected %u Hz / 24-bit audio.", rate]);
+                    if ([audio usesNativeAudio]) {
+                        *retryAudio = YES;
+                        result = @"Device rejected audio configuration.";
+                    }
+                } else {
+                    NSString *audioError = [audio startWithInterface:interface alignment:alignment status:audioStatus];
+                    if (audioError) {
+                        audioStatus(audioError);
+                        if ([audio usesNativeAudio]) {
+                            *retryAudio = YES;
+                            result = audioError;
+                        }
+                    } else {
+                        audioStarted = YES;
+                        audioStartedAt = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                        audioStatus(@"Experimental audio scheduled. Waiting for USB packets…");
+                    }
+                }
+            }
+        }
         BOOL haveSwitchState = NO;
         BOOL ledWriteFailed = NO;
         int sentLEDs = -1;
@@ -206,7 +290,7 @@ static NSString *runControlInput(atomic_bool *stop, const atomic_uchar *footswit
         unsigned analogBackoff = 0;
         int samples[3] = {-1, -1, -1};
         int reported = -1;
-        while (!atomic_load(stop)) {
+        while (!atomic_load(stop) && !*retryAudio) {
             @autoreleasepool {
                 NSError *readError = nil;
                 NSData *reply = request(reader, writer, 0x04, 0.45, &readError);
@@ -214,6 +298,10 @@ static NSString *runControlInput(atomic_bool *stop, const atomic_uchar *footswit
                 if (reply.length < 2 || bytes[0] != 0x04) {
                     if (++misses == 5) {
                         result = failure(@"Poll footswitch state", readError);
+                        if ([audio usesNativeAudio]) {
+                            *retryAudio = YES;
+                            controlTimedOut = readError == nil || (IOReturn)readError.code == kIOReturnTimeout;
+                        }
                         break;
                     }
                     usleep(50000);
@@ -275,8 +363,50 @@ static NSString *runControlInput(atomic_bool *stop, const atomic_uchar *footswit
                         reported = -1;
                     }
                 }
+                if (audioStarted && [audio rateChanged]) {
+                    audioStatus(@"Changing the hardware sample rate…");
+                    *retryAudio = YES;
+                    result = @"Sample rate changed.";
+                    break;
+                }
+                if (audioStarted && ![audio isStreaming]) {
+                    [audio stop];
+                    audioStarted = NO;
+                    if ([audio usesNativeAudio] && !atomic_load(stop)) {
+                        const uint64_t elapsed = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - audioStartedAt;
+                        if (elapsed > 10000000000ull) audioRestarts = 0;
+                        if (++audioRestarts <= 3) {
+                            // The RK2 firmware continues its periodic audio stream
+                            // while host isochronous transfers are aborted. Keep the
+                            // live control interface open and resubmit the audio pipes.
+                            [audio noteRecovery];
+                            audioStatus([NSString stringWithFormat:@"Recovering USB audio in place (%u/3)…", audioRestarts]);
+                            for (unsigned tick = 0; tick < audioRestarts * 3 && !atomic_load(stop); ++tick)
+                                usleep(100000);
+                            if (atomic_load(stop)) break;
+                            NSString *restartError = [audio startWithInterface:interface alignment:alignment status:audioStatus];
+                            if (!restartError) {
+                                audioStarted = YES;
+                                audioStartedAt = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                                audioStatus(@"Audio transfers restarted. Waiting for USB packets…");
+                                continue;
+                            }
+                            [audio stop];
+                            audioStatus(restartError);
+                        }
+                        // If in-place resubmission fails, escalate to a full
+                        // interface reopen with bounded retries.
+                        *retryAudio = YES;
+                        result = @"USB audio stream interrupted.";
+                        break;
+                    }
+                }
                 usleep(25000);
             }
+        }
+        if (audioStarted) {
+            [audio stop];
+            audioStatus(@"Experimental audio disconnected.");
         }
         if (haveSwitchState && sentLEDs != 0 && atomic_load(stop))
             (void)writeFootswitchLEDs(reader, writer, 0);
@@ -284,7 +414,83 @@ static NSString *runControlInput(atomic_bool *stop, const atomic_uchar *footswit
 
     [interface selectAlternateSetting:0 error:nil];
     [interface destroy];
+    if (audio && mayReset && controlTimedOut && !atomic_load(stop)) {
+        audioStatus(@"USB control timed out. Resetting the audio device once…");
+        NSError *resetError = nil;
+        if (resetRigKontrol(stop, &resetError)) {
+            audioStatus(@"USB reset completed. Retrying audio connection…");
+            return runControlInputAttempt(stop, footswitchLEDs, ready, ledStatus, press, pedal,
+                                          audio, audioStatus, NO, retryAudio);
+        }
+        if (!atomic_load(stop))
+            audioStatus(failure(@"USB reset failed; reconnect the board", resetError));
+    }
     return result ?: @"Disconnected.";
+}
+
+static NSString *runControlInput(atomic_bool *stop, const atomic_uchar *footswitchLEDs,
+                                 void (^ready)(void), void (^ledStatus)(BOOL),
+                                 void (^press)(unsigned switchIndex), void (^pedal)(int raw),
+                                 RKAudioSession *audio, void (^audioStatus)(NSString *))
+{
+    unsigned consecutiveFailures = 0;
+    NSString *result = nil;
+    do {
+        BOOL retryAudio = NO;
+        const uint64_t started = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        result = runControlInputAttempt(stop, footswitchLEDs, ready, ledStatus, press, pedal,
+                                        audio, audioStatus, YES, &retryAudio);
+        if (atomic_load(stop) || (!retryAudio && consecutiveFailures == 0)) return result;
+        if ([result isEqualToString:@"Sample rate changed."]) {
+            consecutiveFailures = 0;
+            continue;
+        }
+        // A healthy session resets the short-failure budget. Reopening the
+        // USB interface reproduces the tested manual quit/relaunch recovery.
+        if (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - started > 10000000000ull)
+            consecutiveFailures = 0;
+        if (++consecutiveFailures > 5)
+            return @"Audio recovery failed repeatedly. Click Reconnect to try again.";
+        [audio noteRecovery];
+        audioStatus([NSString stringWithFormat:@"Recovering USB audio automatically (%u/5)…", consecutiveFailures]);
+        const unsigned waitTicks = MIN(consecutiveFailures * 4, 20);
+        for (unsigned tick = 0; tick < waitTicks && !atomic_load(stop); ++tick)
+            usleep(100000);
+    } while (!atomic_load(stop));
+    return result ?: @"Disconnected.";
+}
+
+// A separate destination receives only channel 16, CC 20–25. Never send a
+// received state back through the controller source. Coalesce each event list
+// before handing the changes to the main queue, where physical clicks run.
+typedef struct {
+    uint8_t valid;
+    uint8_t on;
+} LEDFeedback;
+
+static void collectFeedback(void *context, MIDITimeStamp timestamp, MIDIUniversalMessage message)
+{
+    (void)timestamp;
+    if (message.type != kMIDIMessageTypeChannelVoice1 || message.group != 0
+        || message.channelVoice1.status != kMIDICVStatusControlChange
+        || message.channelVoice1.channel != 15)
+        return;
+    const unsigned cc = message.channelVoice1.controlChange.index;
+    const unsigned value = message.channelVoice1.controlChange.data;
+    if (cc < 20 || cc >= 20 + FootswitchCount || (value != 0 && value != 127))
+        return;
+    LEDFeedback *state = context;
+    const uint8_t bit = 1u << (cc - 20);
+    state->valid |= bit;
+    if (value == 127) state->on |= bit;
+    else state->on &= ~bit;
+}
+
+static LEDFeedback parseFeedback(const MIDIEventList *events)
+{
+    LEDFeedback state = {0};
+    MIDIEventListForEachEvent(events, collectFeedback, &state);
+    return state;
 }
 
 @interface Bridge : NSObject <NSApplicationDelegate, NSWindowDelegate>
@@ -294,6 +500,8 @@ static NSString *runControlInput(atomic_bool *stop, const atomic_uchar *footswit
     NSWindow *_window;
     NSTextField *_status;
     NSTextField *_lastEvent;
+    NSTextField *_audioStatus;
+    RKAudioSession *_audio;
     NSButton *_connect;
     NSTextField *_pedalStatus;
     NSProgressIndicator *_pedalLevel;
@@ -304,11 +512,13 @@ static NSString *runControlInput(atomic_bool *stop, const atomic_uchar *footswit
     NSTextField *_switchValues[FootswitchCount];
     MIDIClientRef _client;
     MIDIEndpointRef _source;
+    MIDIEndpointRef _ledDestination;
     atomic_bool _stop;
     atomic_uchar _footswitchLEDs;
     BOOL _running;
     BOOL _quitting;
     BOOL _toggles[7];
+    unsigned _alwaysOnMask;
     int _pedalRaw;
     int _heel;
     int _toe;
@@ -318,11 +528,63 @@ static NSString *runControlInput(atomic_bool *stop, const atomic_uchar *footswit
     BOOL _pedalUnavailable;
 }
 
-- (void)showValue:(UInt32)value forSwitch:(unsigned)index
+- (BOOL)isAlwaysOnSwitch:(unsigned)index
 {
-    const BOOL on = value == 127;
+    return index < FootswitchCount && (_alwaysOnMask & (1u << index)) != 0;
+}
+
+- (void)updateSwitchIndicator:(unsigned)index
+{
+    const BOOL alwaysOn = [self isAlwaysOnSwitch:index];
+    const BOOL on = !alwaysOn && _toggles[index];
+    const uint8_t bit = 1u << index;
+    if (on)
+        atomic_fetch_or(&_footswitchLEDs, bit);
+    else
+        atomic_fetch_and(&_footswitchLEDs, (uint8_t)~bit);
+
     _switchLights[index].contentTintColor = on ? NSColor.systemGreenColor : NSColor.systemGrayColor;
-    _switchValues[index].stringValue = on ? @"On · 127" : @"Off · 0";
+    _switchValues[index].stringValue = alwaysOn ? @"Press · 127" : (on ? @"On · 127" : @"Off · 0");
+}
+
+- (void)applyFeedback:(LEDFeedback)state
+{
+    for (unsigned i = 0; i < FootswitchCount; ++i) {
+        const uint8_t bit = 1u << i;
+        if (!(state.valid & bit) || [self isAlwaysOnSwitch:i])
+            continue;
+        const BOOL on = (state.on & bit) != 0;
+        if (_toggles[i] != on) {
+            // The next press must invert the rack state, including after recall.
+            _toggles[i] = on;
+            [self updateSwitchIndicator:i];
+        }
+    }
+}
+
+- (OSStatus)openFeedbackDestination
+{
+    __weak Bridge *owner = self;
+    return MIDIDestinationCreateWithProtocol(_client, CFSTR("Rig Kontrol 2 Bridge LEDs"),
+        kMIDIProtocol_1_0, &_ledDestination, ^(const MIDIEventList *events, void *context) {
+            (void)context;
+            const LEDFeedback state = parseFeedback(events);
+            if (state.valid)
+                dispatch_async(dispatch_get_main_queue(), ^{ [owner applyFeedback:state]; });
+        });
+}
+
+- (void)setAlwaysOn:(NSButton *)sender
+{
+    const unsigned index = (unsigned)sender.tag;
+    const unsigned bit = 1u << index;
+    if (sender.state == NSControlStateValueOn)
+        _alwaysOnMask |= bit;
+    else
+        _alwaysOnMask &= ~bit;
+
+    [NSUserDefaults.standardUserDefaults setInteger:_alwaysOnMask forKey:AlwaysOnSwitchesKey];
+    [self updateSwitchIndicator:index];
 }
 
 - (void)addSwitchIndicatorsTo:(NSView *)content
@@ -330,8 +592,8 @@ static NSString *runControlInput(atomic_bool *stop, const atomic_uchar *footswit
     NSImage *dot = [NSImage imageWithSystemSymbolName:@"circle.fill" accessibilityDescription:nil];
     for (unsigned index = 0; index < FootswitchCount; ++index) {
         CGFloat x = 24 + (index % 3) * 134;
-        CGFloat y = 340 - (index / 3) * 70;
-        NSBox *tile = [[NSBox alloc] initWithFrame:NSMakeRect(x, y, 124, 62)];
+        CGFloat y = 366 - (index / 3) * 96;
+        NSBox *tile = [[NSBox alloc] initWithFrame:NSMakeRect(x, y, 124, 88)];
         tile.boxType = NSBoxCustom;
         tile.borderWidth = 1;
         tile.borderColor = NSColor.separatorColor;
@@ -340,7 +602,7 @@ static NSString *runControlInput(atomic_bool *stop, const atomic_uchar *footswit
         tile.contentViewMargins = NSZeroSize;
         [content addSubview:tile];
 
-        NSImageView *light = [[NSImageView alloc] initWithFrame:NSMakeRect(12, 23, 16, 16)];
+        NSImageView *light = [[NSImageView alloc] initWithFrame:NSMakeRect(12, 49, 16, 16)];
         light.image = dot;
         light.imageScaling = NSImageScaleProportionallyUpOrDown;
         light.accessibilityElement = NO;
@@ -350,17 +612,28 @@ static NSString *runControlInput(atomic_bool *stop, const atomic_uchar *footswit
         NSString *name = [NSString stringWithFormat:@"Switch %u", index + 1];
         NSTextField *label = [NSTextField labelWithString:name];
         label.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
-        label.frame = NSMakeRect(36, 32, 80, 18);
+        label.frame = NSMakeRect(36, 58, 80, 18);
         [tile.contentView addSubview:label];
 
         NSTextField *value = [NSTextField labelWithString:@""];
         value.textColor = NSColor.secondaryLabelColor;
         value.font = [NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightRegular];
         value.accessibilityLabel = [name stringByAppendingString:@" MIDI value"];
-        value.frame = NSMakeRect(36, 12, 80, 17);
+        value.frame = NSMakeRect(36, 38, 80, 17);
         [tile.contentView addSubview:value];
         _switchValues[index] = value;
-        [self showValue:0 forSwitch:index];
+
+        NSButton *alwaysOn = [NSButton checkboxWithTitle:@"Always On"
+                                                target:self action:@selector(setAlwaysOn:)];
+        alwaysOn.frame = NSMakeRect(10, 8, 104, 24);
+        alwaysOn.font = [NSFont systemFontOfSize:12];
+        alwaysOn.tag = index;
+        alwaysOn.state = [self isAlwaysOnSwitch:index] ? NSControlStateValueOn : NSControlStateValueOff;
+        alwaysOn.accessibilityLabel = [name stringByAppendingString:@" Always On"];
+        alwaysOn.toolTip = @"Send MIDI value 127 on every press.";
+        [tile.contentView addSubview:alwaysOn];
+
+        [self updateSwitchIndicator:index];
     }
 }
 
@@ -475,6 +748,14 @@ static NSString *runControlInput(atomic_bool *stop, const atomic_uchar *footswit
     (void)notification;
     atomic_init(&_stop, false);
     atomic_init(&_footswitchLEDs, 0);
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    if ([defaults objectForKey:AlwaysOnSwitchesKey]) {
+        _alwaysOnMask = (unsigned)[defaults integerForKey:AlwaysOnSwitchesKey] & ((1u << FootswitchCount) - 1u);
+    } else if ([defaults boolForKey:LegacyPresetModeKey]) {
+        // Preserve the previous version's shared setting for switches 4 and 5.
+        _alwaysOnMask = (1u << 3) | (1u << 4);
+        [defaults setInteger:_alwaysOnMask forKey:AlwaysOnSwitchesKey];
+    }
     _pedalRaw = _heel = _toe = _pendingHeel = _lastPedalValue = -1;
     NSArray *calibration = [NSUserDefaults.standardUserDefaults arrayForKey:PedalCalibrationKey];
     if (calibration.count == 2 && [calibration[0] isKindOfClass:NSNumber.class]
@@ -486,22 +767,31 @@ static NSString *runControlInput(atomic_bool *stop, const atomic_uchar *footswit
             _toe = toe;
         }
     }
-    _window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 440, 467)
+    NSError *audioArgumentError = nil;
+    _audio = [RKAudioSession sessionFromArguments:NSProcessInfo.processInfo.arguments error:&audioArgumentError];
+    _window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 440, 565)
         styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable backing:NSBackingStoreBuffered defer:NO];
-    _window.title = @"Rig Kontrol 2 MIDI Bridge";
+    _window.title = @"Rig Kontrol 2 Bridge · Native Audio 0.6.1";
     _window.delegate = self;
     [_window center];
     NSMenu *menu = [[NSMenu alloc] init];
     NSMenuItem *appItem = [[NSMenuItem alloc] init];
     [menu addItem:appItem];
     NSMenu *appMenu = [[NSMenu alloc] init];
+    [appMenu addItemWithTitle:@"About Rig Kontrol 2 Bridge" action:@selector(orderFrontStandardAboutPanel:) keyEquivalent:@""];
+    [appMenu addItem:[NSMenuItem separatorItem]];
     [appMenu addItemWithTitle:@"Quit Rig Kontrol 2 Bridge" action:@selector(terminate:) keyEquivalent:@"q"];
     appItem.submenu = appMenu;
     NSApp.mainMenu = menu;
 
     NSView *content = _window.contentView;
+    _audioStatus = [NSTextField wrappingLabelWithString:audioArgumentError.localizedDescription ?:
+        (_audio ? @"Audio configured. Waiting for the board…" : @"MIDI-only mode.")];
+    _audioStatus.frame = NSMakeRect(24, 518, 392, 35);
+    _audioStatus.textColor = NSColor.secondaryLabelColor;
+    [content addSubview:_audioStatus];
     _status = [NSTextField wrappingLabelWithString:@"Opening the USB control interface…"];
-    _status.frame = NSMakeRect(24, 409, 392, 40);
+    _status.frame = NSMakeRect(24, 467, 392, 40);
     _status.accessibilityLabel = @"USB status";
     [content addSubview:_status];
 
@@ -525,14 +815,24 @@ static NSString *runControlInput(atomic_bool *stop, const atomic_uchar *footswit
     test.frame = NSMakeRect(135, 27, 158, 34);
     [content addSubview:test];
 
+    if ([_audio usesNativeAudio]) {
+        NSButton *restartAudio = [NSButton buttonWithTitle:@"Restart Audio" target:self action:@selector(restartAudio:)];
+        restartAudio.frame = NSMakeRect(300, 27, 122, 34);
+        restartAudio.toolTip = @"Interrupt the audio stream and exercise automatic recovery";
+        [content addSubview:restartAudio];
+    }
+
     OSStatus result = MIDIClientCreateWithBlock(CFSTR("Rig Kontrol 2 Bridge"), &_client, ^(const MIDINotification *note) {
         (void)note;
     });
     if (result == noErr)
         result = MIDISourceCreateWithProtocol(_client, CFSTR("Rig Kontrol 2 Bridge"), kMIDIProtocol_1_0, &_source);
-    if (result == noErr)
+    if (result == noErr) {
+        // Preserve controller and audio functionality if feedback is unavailable.
+        if ([self openFeedbackDestination] != noErr)
+            port.stringValue = @"LED feedback unavailable. MIDI input is still active.";
         [self connect:nil];
-    else
+    } else
         _status.stringValue = [NSString stringWithFormat:@"Could not create the Core MIDI port (%d).", (int)result];
 
     [_window makeKeyAndOrderFront:nil];
@@ -573,6 +873,10 @@ static NSString *runControlInput(atomic_bool *stop, const atomic_uchar *footswit
                     self->_lastPedalValue = -1;
                 [self updatePedalDisplay];
             });
+        }, self->_audio, ^(NSString *audioStatus) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                self->_audioStatus.stringValue = audioStatus;
+            });
         });
         dispatch_async(dispatch_get_main_queue(), ^{
             self->_running = NO;
@@ -587,23 +891,25 @@ static NSString *runControlInput(atomic_bool *stop, const atomic_uchar *footswit
     });
 }
 
+- (void)restartAudio:(id)sender
+{
+    (void)sender;
+    if (_running) [_audio requestRecovery];
+    else [self connect:nil];
+}
+
 - (void)emit:(unsigned)index physical:(BOOL)physical
 {
     if (_source == 0)
         return;
     const UInt32 controller = 20u + index;
-    const UInt32 value = _toggles[index] ? 0u : 127u;
+    const BOOL alwaysOn = [self isAlwaysOnSwitch:index];
+    const UInt32 value = (alwaysOn || !_toggles[index]) ? 127u : 0u;
     const OSStatus result = [self sendControl:controller value:value];
-    if (result == noErr) {
+    if (result == noErr && !alwaysOn) {
         _toggles[index] = value == 127u;
-        if (index < FootswitchCount) {
-            const uint8_t bit = 1u << index;
-            if (_toggles[index])
-                atomic_fetch_or(&_footswitchLEDs, bit);
-            else
-                atomic_fetch_and(&_footswitchLEDs, (uint8_t)~bit);
-            [self showValue:value forSwitch:index];
-        }
+        if (index < FootswitchCount)
+            [self updateSwitchIndicator:index];
     }
     _lastEvent.stringValue = result == noErr
         ? [NSString stringWithFormat:@"%@  →  CC %u = %u",
@@ -616,6 +922,14 @@ static NSString *runControlInput(atomic_bool *stop, const atomic_uchar *footswit
 {
     (void)sender;
     [self emit:0 physical:NO];
+}
+
+- (void)applicationWillTerminate:(NSNotification *)notification
+{
+    (void)notification;
+    if (_ledDestination) MIDIEndpointDispose(_ledDestination);
+    if (_source) MIDIEndpointDispose(_source);
+    if (_client) MIDIClientDispose(_client);
 }
 
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)sender
@@ -638,6 +952,8 @@ static NSString *runControlInput(atomic_bool *stop, const atomic_uchar *footswit
 int main(void)
 {
     @autoreleasepool {
+        if ([NSProcessInfo.processInfo.arguments containsObject:@"--audio-list-devices"])
+            return [RKAudioSession listCoreAudioDevices];
         NSApplication *app = NSApplication.sharedApplication;
         [app setActivationPolicy:NSApplicationActivationPolicyRegular];
         Bridge *delegate = [[Bridge alloc] init];

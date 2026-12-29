@@ -1,0 +1,5 @@
+Found device 125, status 0
+Nominal sample rate 48000, status 0
+Requested 64 samples; set 0, property 64 (status 0)
+Running requested 64, active buffer 64 (status 0)
+Run 64: 1440512 frames, 22508 callbacks, actual frames 64..64, stop 0

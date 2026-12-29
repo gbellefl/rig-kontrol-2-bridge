@@ -1,2 +1,14 @@
 .DS_Store
-/*.app/
+*.app/
+*.pkg
+*.o
+*.zip
+*.raw
+*.wav
+*.aif
+*.asd
+/test-adaptive
+/test-low-margin
+/test-hal
+/test-audio
+/check-switches
